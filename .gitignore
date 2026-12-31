@@ -1,0 +1,15 @@
+# Godot generated data
+.godot/
+.import/
+export_credentials.cfg
+
+# Exported Web build and local output
+/build/
+/dist/
+/exports/
+
+# Local editor/OS artifacts
+.DS_Store
+Thumbs.db
+*.tmp
+*.swp
