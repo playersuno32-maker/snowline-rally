@@ -1,0 +1,81 @@
+extends Node3D
+## Controls-only composition. No race, timer, surface mechanics or save state.
+const Vehicle = preload("res://scripts/vehicle.gd")
+const UI = preload("res://scripts/ui.gd")
+const Track = preload("res://scripts/track.gd")
+const ChaseCamera = preload("res://scripts/chase_camera.gd")
+var vehicle: CharacterBody3D
+var hud: CanvasLayer
+var track: Node3D
+var camera: Camera3D
+
+func _ready() -> void:
+	# Collect one normalized input snapshot before the vehicle's physics
+	# tick. The vehicle remains the sole motion/state owner.
+	process_physics_priority = -100
+	_build_light()
+	track = Track.new()
+	track.name = "TestPad"
+	add_child(track)
+	vehicle = Vehicle.new()
+	vehicle.name = "Vehicle"
+	vehicle.transform = track.spawn_transform()
+	add_child(vehicle)
+	camera = ChaseCamera.new()
+	camera.name = "ChaseCamera"
+	add_child(camera)
+	camera.setup(vehicle)
+	hud = UI.new()
+	hud.name = "ControlsHUD"
+	add_child(hud)
+
+func _physics_process(_delta: float) -> void:
+	if not is_instance_valid(hud) or not is_instance_valid(vehicle):
+		return
+	var state: Dictionary = hud.sample_input()
+	vehicle.set_controls(
+		float(state.get("throttle",0.)),
+		float(state.get("brake",0.)),
+		float(state.get("steering",0.)),
+		bool(state.get("handbrake",false)),
+		bool(state.get("reverse",false))
+	)
+
+func _process(_delta: float) -> void:
+	if is_instance_valid(hud) and is_instance_valid(vehicle):
+		hud.update_telemetry(vehicle.speed_kmh(),vehicle.is_reverse())
+
+func _build_light() -> void:
+	var environment := Environment.new()
+	environment.background_mode = Environment.BG_SKY
+	var sky_material := ProceduralSkyMaterial.new()
+	sky_material.sky_top_color = Color("#8aa9c1")
+	sky_material.sky_horizon_color = Color("#d5e3e5")
+	sky_material.ground_bottom_color = Color("#778789")
+	sky_material.ground_horizon_color = Color("#bdcdcf")
+	sky_material.sky_curve = .19
+	sky_material.ground_curve = .23
+	var sky := Sky.new()
+	sky.sky_material = sky_material
+	sky.radiance_size = Sky.RADIANCE_SIZE_64
+	environment.sky = sky
+	environment.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+	environment.ambient_light_color = Color("#dce6ea")
+	environment.ambient_light_energy = .64
+	environment.reflected_light_source = Environment.REFLECTION_SOURCE_SKY
+	var world := WorldEnvironment.new()
+	world.name = "OutdoorEnvironment"
+	world.environment = environment
+	add_child(world)
+	var sun := DirectionalLight3D.new()
+	sun.name = "Daylight"
+	sun.light_color = Color("#fff2df")
+	sun.light_energy = 1.12
+	sun.light_specular = .38
+	sun.shadow_enabled = true
+	sun.directional_shadow_max_distance = 55.
+	sun.directional_shadow_mode = DirectionalLight3D.SHADOW_ORTHOGONAL
+	sun.shadow_bias = .045
+	sun.shadow_normal_bias = .55
+	add_child(sun)
+	sun.rotation_degrees = Vector3(-48.,-37.,0.)
