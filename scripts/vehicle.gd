@@ -31,6 +31,10 @@ var _contact_ids:=PackedInt32Array([0,0,0,0])
 var _wheel_contacts:=PackedVector3Array([Vector3.ZERO,Vector3.ZERO,Vector3.ZERO,Vector3.ZERO])
 var _surface_id:=Surface.ASPHALT
 var _surface_initialized:=false
+var _wheel_normals:=PackedVector3Array([Vector3.UP,Vector3.UP,Vector3.UP,Vector3.UP])
+var _wheel_hit:=PackedByteArray([0,0,0,0])
+var _airborne_time:=0.
+var _cargo_visible_requested:=false
 
 func _ready()->void:
 	if _built:return
@@ -46,6 +50,14 @@ func _ready()->void:
 	collider.shape=shape;collider.position.y=.655
 	add_child(collider)
 	_visual=Visual.new();_visual.name="RallyCarVisual";add_child(_visual)
+	_visual.set_cargo_visible(_cargo_visible_requested)
+
+func set_cargo_visible(enabled:bool)->void:
+	_cargo_visible_requested=enabled
+	if is_instance_valid(_visual):_visual.set_cargo_visible(enabled)
+
+func wheel_contact_normals()->PackedVector3Array:return _wheel_normals.duplicate()
+func wheel_contact_valid()->PackedByteArray:return _wheel_hit.duplicate()
 
 func set_controls(throttle:float,brake:float,steering:float,handbrake:bool,reverse_requested:bool)->void:
 	_throttle=clampf(throttle,0.,1.)
@@ -75,11 +87,13 @@ func _sample_wheel_surfaces(dt:float)->void:
 	var counts:=PackedInt32Array([0,0,0,0])
 	for i in WHEEL_CONTACT_OFFSETS.size():
 		var p:=global_transform * WHEEL_CONTACT_OFFSETS[i]
+		_wheel_normals[i]=Vector3.UP;_wheel_hit[i]=0
 		if grounded:
 			var q:=PhysicsRayQueryParameters3D.create(p+Vector3.UP*.43,p-Vector3.UP*.63,collision_mask)
 			q.exclude=[get_rid()]
 			var hit:=state.intersect_ray(q)
-			if not hit.is_empty() and float(hit.normal.y)>.30:p=hit.position
+			if not hit.is_empty() and float(hit.normal.y)>.30:
+				p=hit.position;_wheel_normals[i]=hit.normal;_wheel_hit[i]=1
 			var id:=Surface.ASPHALT
 			if _surface_sampler.is_valid():id=Surface.valid_id(int(_surface_sampler.call(p)))
 			_contact_ids[i]=id
@@ -101,6 +115,21 @@ func _sample_wheel_surfaces(dt:float)->void:
 			if counts[id]>0:weighted+=float(_surface_tables[id][key])*counts[id]*.25
 		_coefficients[key]=lerpf(float(_coefficients[key]),weighted,blend)
 	_surface_initialized=true
+	_update_visual_ground(dt)
+
+func _update_visual_ground(dt:float)->void:
+	if not is_instance_valid(_visual):return
+	for hit in _wheel_hit:
+		if not hit:return
+	# Four physical ray intersections, not an artificial vehicle transform.
+	# The box-shaped CharacterBody stays upright for stable physics, while
+	# the model's wheel plane follows the measured gentle road pitch/roll.
+	var fl:=_wheel_contacts[0].y;var fr:=_wheel_contacts[1].y
+	var rl:=_wheel_contacts[2].y;var rr:=_wheel_contacts[3].y
+	var pitch:=atan2((fl+fr-rl-rr)*.5,WHEELBASE)
+	var roll:=atan2((fr+rr-fl-rl)*.5,1.69)
+	var offset:float=(fl+fr+rl+rr)*.25-global_position.y
+	_visual.set_ground_pose(pitch,roll,offset,dt)
 
 func speed_kmh()->float:
 	return Vector2(velocity.x,velocity.z).length()*3.6
@@ -117,6 +146,9 @@ func reset_motion()->void:
 	set_controls(0.,0.,0.,false,false)
 	_coefficients=Surface.properties(Surface.ASPHALT)
 	_contact_ids.fill(Surface.ASPHALT);_surface_id=Surface.ASPHALT;_surface_initialized=false
+	_wheel_hit.fill(0);_wheel_normals.fill(Vector3.UP)
+	for i in WHEEL_CONTACT_OFFSETS.size():_wheel_contacts[i]=global_transform * WHEEL_CONTACT_OFFSETS[i]
+	_airborne_time=0.
 	if is_instance_valid(_visual):_visual.reset_state()
 
 func _physics_process(dt:float)->void:
@@ -173,18 +205,34 @@ func _physics_process(dt:float)->void:
 	planar=fwd*forward_speed+right*lateral
 	if planar.length()<.025 and _throttle<=.005:planar=Vector3.ZERO
 	velocity.x=planar.x;velocity.z=planar.z
-	velocity.y=velocity.y-GRAVITY*dt if not is_on_floor() else -1.05
+	var was_grounded:=is_on_floor()
+	if not was_grounded:_airborne_time+=dt
+	# Gravity applies only when airborne. Grounded negative velocity
+	# pushes a stopped upright chassis into a shallow concave road face,
+	# causing repeated collision recovery to cancel acceleration. The
+	# CharacterBody's floor snap/slide already follows actual road slopes.
+	velocity.y=velocity.y-GRAVITY*dt if not was_grounded else 0.0
 	var pre_velocity:=Vector3(velocity.x,0.,velocity.z)
+	var falling_speed:=maxf(0.,-velocity.y)
 	move_and_slide()
 	_impact_cooldown=maxf(0.,_impact_cooldown-dt)
+	var strongest_impact:=0.
+	var floor_collision:=false
 	for i in get_slide_collision_count():
 		var hit:=get_slide_collision(i)
 		var n:=hit.get_normal()
+		if n.y>.60:floor_collision=true
 		if absf(n.y)<.60:
 			var normal_speed:=maxf(0.,-pre_velocity.dot(n))
-			if normal_speed>1.9 and _impact_cooldown<=0.:
-				impacted.emit(normal_speed)
-				_impact_cooldown=.28
+			if normal_speed>1.9:strongest_impact=maxf(strongest_impact,normal_speed)
+	# A hard vertical collision is only an actual airborne landing. Floor
+	# snap/small slope changes and normal grounded contact can never
+	# inflict cargo damage.
+	if not was_grounded and is_on_floor() and floor_collision and _airborne_time>.08 and falling_speed>4.:
+		strongest_impact=maxf(strongest_impact,falling_speed)
+	if is_on_floor():_airborne_time=0.
+	if strongest_impact>0. and _impact_cooldown<=0.:
+		impacted.emit(strongest_impact);_impact_cooldown=.28
 	_signed_speed=Vector3(velocity.x,0.,velocity.z).dot(fwd)
 	_slip=Vector3(velocity.x,0.,velocity.z).dot(right)
 	_sample_wheel_surfaces(dt)

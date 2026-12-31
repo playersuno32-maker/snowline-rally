@@ -79,7 +79,7 @@ func zero_input(s:Dictionary) -> bool:
 
 func run() -> void:
 	root.size=Vector2i(1280,720)
-	var scene:PackedScene=load("res://scenes/main.tscn")
+	var scene:PackedScene=load("res://tests/fixtures/flat_pad.tscn")
 	world=scene.instantiate()
 	root.add_child(world)
 	current_scene=world

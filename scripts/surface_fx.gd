@@ -25,6 +25,7 @@ class MarkRing:
 	var material:ShaderMaterial
 	var birth:=PackedFloat64Array()
 	var points:=PackedVector3Array()
+	var frames:Array[Transform3D]=[]
 	var next:int=0
 	var used:int=0
 	var active:int=0
@@ -41,6 +42,8 @@ class Droplet:
 	var phase:=0.0
 	var birth:=Vector3.ZERO
 	var ground_y:=0.0
+	var ground_point:=Vector3.ZERO
+	var ground_normal:=Vector3.UP
 
 class BallisticPool:
 	var multi:MultiMesh
@@ -59,6 +62,10 @@ var _enabled:=true
 var _clock:=0.0
 var _expire_accum:=0.0
 var _previous:=PackedVector3Array()
+var _previous_normals:=PackedVector3Array()
+var _previous_valid:=PackedByteArray()
+var _particle_ground_checks:=0
+var _particle_landings:=0
 var _distance_remainder:=PackedFloat32Array()
 var _particle_remainder:=PackedFloat32Array()
 var _last_ids:=PackedInt32Array()
@@ -182,7 +189,7 @@ func _allocate()->void:
 	for s in range(4):
 		var ring:=_mark_rings[s]
 		ring.multi.instance_count=budget
-		ring.birth.resize(budget);ring.points.resize(budget)
+		ring.birth.resize(budget);ring.points.resize(budget);ring.frames.resize(budget)
 		var pool:=_particle_pools[s]
 		pool.capacity=0 if s==ASPHALT else particle_budget[s-1]
 		pool.multi.instance_count=pool.capacity
@@ -206,7 +213,9 @@ func set_enabled(enabled:bool)->void:
 func reset()->void:
 	## Called by composition after restart/teleport. Also safe pre-setup.
 	_clock=0.;_expire_accum=0.;_has_history=false;_last_signed_speed=0.
-	_previous.resize(WHEELS)
+	_previous.resize(WHEELS);_previous_normals.resize(WHEELS);_previous_normals.fill(Vector3.UP)
+	_previous_valid.resize(WHEELS);_previous_valid.fill(0)
+	_particle_ground_checks=0;_particle_landings=0
 	_distance_remainder.resize(WHEELS);_distance_remainder.fill(0.)
 	_particle_remainder.resize(WHEELS);_particle_remainder.fill(0.)
 	_last_ids.resize(WHEELS);_last_ids.fill(-1)
@@ -222,8 +231,9 @@ func reset()->void:
 
 func clear()->void:reset()
 
-func _reseed(contacts:PackedVector3Array,ids:PackedInt32Array,signed:float)->void:
+func _reseed(contacts:PackedVector3Array,ids:PackedInt32Array,signed:float,normals:PackedVector3Array,valid:PackedByteArray)->void:
 	_previous=contacts.duplicate()
+	_previous_normals=normals.duplicate();_previous_valid=valid.duplicate()
 	_last_ids=ids.duplicate()
 	_distance_remainder.fill(0.);_particle_remainder.fill(0.)
 	_has_history=true
@@ -242,11 +252,15 @@ func _physics_process(dt:float)->void:
 	var contacts:PackedVector3Array=vehicle.wheel_contacts()
 	var ids:PackedInt32Array=vehicle.contact_surface_ids()
 	var signed:float=vehicle.signed_speed_mps()
-	if contacts.size()!=WHEELS or ids.size()!=WHEELS:
+	var normals:=PackedVector3Array([Vector3.UP,Vector3.UP,Vector3.UP,Vector3.UP])
+	var valid:=PackedByteArray([1,1,1,1])
+	if vehicle.has_method("wheel_contact_normals"):normals=vehicle.wheel_contact_normals()
+	if vehicle.has_method("wheel_contact_valid"):valid=vehicle.wheel_contact_valid()
+	if contacts.size()!=WHEELS or ids.size()!=WHEELS or normals.size()!=WHEELS or valid.size()!=WHEELS:
 		_has_history=false
 		return
 	if not _has_history or dt>.22:
-		_reseed(contacts,ids,signed)
+		_reseed(contacts,ids,signed,normals,valid)
 		return
 	var speed:float=vehicle.speed_kmh()/3.6
 	var slip:float=absf(vehicle.slip_speed_mps())
@@ -256,36 +270,40 @@ func _physics_process(dt:float)->void:
 	# across the map. The composition should still reset prior marks on restart.
 	for i in WHEELS:
 		if contacts[i].distance_to(_previous[i])>MAX_CONTACT_JUMP:
-			_reseed(contacts,ids,signed)
+			_reseed(contacts,ids,signed,normals,valid)
 			return
 	if not vehicle.is_on_floor() or speed<.48:
-		_reseed(contacts,ids,signed)
+		_reseed(contacts,ids,signed,normals,valid)
 		return
 	var right:=vehicle.global_basis.x.normalized()
 	for i in WHEELS:
 		var p:=contacts[i]
 		var old:=_previous[i]
 		var off:=p-old
-		off.y=0.
-		var dist:=off.length()
-		_previous[i]=p
+		var dist:=off.length() # real three-dimensional tyre path, including grades
+		var old_normal:=_previous_normals[i];var normal:=normals[i]
+		var was_valid:=_previous_valid[i]
+		_previous[i]=p;_previous_normals[i]=normal;_previous_valid[i]=valid[i]
 		var current_id:=ids[i]
 		var old_id:=_last_ids[i]
 		_last_ids[i]=current_id
-		if current_id<0 or current_id>3 or dist<.004:
+		if current_id<0 or current_id>3 or dist<.004 or not valid[i] or not was_valid:
 			_distance_remainder[i]=0.
 			_particle_remainder[i]=0.
 			continue
 		var direction:=off/dist
-		var outward:=right*signf((p-vehicle.global_position).dot(right))
-		if outward.length_squared()<.01:outward=direction.cross(Vector3.UP)
+		var outward:Vector3=right*signf((p-vehicle.global_position).dot(right))
+		outward=(outward-normal*outward.dot(normal)).normalized()
+		if outward.length_squared()<.01:outward=direction.cross(normal).normalized()
 		# Fixed distance sampling, independent of FPS. Actual trace alignment
 		# follows the contact trajectory, including reverse and curved slides.
 		var remaining:float=_distance_remainder[i]
 		var first:=MARK_STEP-remaining
 		var traversed:=first
 		while traversed<=dist+.00001:
-			var contact:=old.lerp(p,clampf(traversed/dist,0.,1.))
+			var fraction:=clampf(traversed/dist,0.,1.)
+			var contact:=old.lerp(p,fraction)
+			var mark_normal:=old_normal.lerp(normal,fraction).normalized()
 			# Mid-tick transitions query the physical surface at that exact
 			# interpolated point, not a single body-center classification.
 			var s:=current_id
@@ -294,7 +312,7 @@ func _physics_process(dt:float)->void:
 				var strength:=clampf(.83+slip*.07,.83,1.)
 				if s==ASPHALT:
 					strength=clampf(maxf((slip-.7)/2.1,(decel-6.5)/6.0),0.,1.)
-				if strength>.10:_add_mark(s,contact,direction,strength)
+				if strength>.10:_add_mark(s,contact,direction,strength,mark_normal)
 			traversed+=MARK_STEP
 		_distance_remainder[i]=fmod(remaining+dist,MARK_STEP)
 		# Reset rates on surface transitions; no stored mud emissions appear
@@ -313,21 +331,26 @@ func _physics_process(dt:float)->void:
 		_particle_remainder[i]=fmod(count_float,1.0)
 		for j in count:
 			# Randomized origin along this step, classified by actual track.
-			var origin:=old.lerp(p,_rng.randf())
+			var fraction:=_rng.randf()
+			var origin:=old.lerp(p,fraction)
 			if int(track.surface_at(origin))!=current_id:continue
-			_emit_particle(current_id,origin,direction,outward,speed,slip)
+			var ground_normal:=old_normal.lerp(normal,fraction).normalized()
+			_emit_particle(current_id,origin,direction,outward,speed,slip,ground_normal)
 
-func _add_mark(s:int,p:Vector3,direction:Vector3,strength:float)->void:
+func _add_mark(s:int,p:Vector3,direction:Vector3,strength:float,normal:Vector3=Vector3.UP)->void:
 	var ring:=_mark_rings[s]
 	var i:=ring.next
-	var f:=direction.normalized()
-	var w:=Vector3.UP.cross(f).normalized()
-	var tr:=Transform3D(Basis(w*float(MARK_WIDTHS[s]),Vector3.UP,f*(MARK_STEP+.018)),Vector3(p.x,p.y+MARK_HEIGHT+float(s)*.0007,p.z))
+	var n:=normal.normalized()
+	if n.length_squared()<.1:n=Vector3.UP
+	var f:Vector3=(direction-n*direction.dot(n)).normalized()
+	if f.length_squared()<.1:return
+	var w:=n.cross(f).normalized()
+	var tr:=Transform3D(Basis(w*float(MARK_WIDTHS[s]),n,f*(MARK_STEP+.018)),p+n*(MARK_HEIGHT+float(s)*.0007))
 	ring.multi.set_instance_transform(i,tr)
 	ring.multi.set_instance_custom_data(i,Color(strength,fmod(_clock,CLOCK_PERIOD)/CLOCK_PERIOD,_rng.randf(),1.))
 	if ring.birth[i]<0.:ring.active+=1
 	ring.birth[i]=_clock
-	ring.points[i]=tr.origin
+	ring.points[i]=tr.origin;ring.frames[i]=tr
 	ring.next=(i+1)%ring.multi.instance_count
 	ring.used=mini(ring.used+1,ring.multi.instance_count)
 	ring.multi.visible_instance_count=ring.used
@@ -347,7 +370,7 @@ func _expire_marks()->void:
 			ring.active=0;ring.used=0;ring.next=0
 			ring.multi.visible_instance_count=0
 
-func _emit_particle(s:int,p:Vector3,direction:Vector3,outward:Vector3,speed:float,slip:float)->void:
+func _emit_particle(s:int,p:Vector3,direction:Vector3,outward:Vector3,speed:float,slip:float,normal:Vector3=Vector3.UP)->void:
 	var pool:=_particle_pools[s]
 	if pool.active>=pool.capacity:return
 	var d:=pool.droplets[pool.active]
@@ -357,8 +380,10 @@ func _emit_particle(s:int,p:Vector3,direction:Vector3,outward:Vector3,speed:floa
 	d.age=0.
 	d.phase=_rng.randf_range(0.,TAU)
 	d.spin=_rng.randf_range(-9.,9.)
-	d.ground_y=p.y
-	d.position=Vector3(p.x,p.y+_rng.randf_range(.045,.10),p.z)+outward*_rng.randf_range(.025,.115)
+	d.ground_y=p.y;d.ground_point=p;d.ground_normal=normal.normalized()
+	if d.ground_normal.y<.30:d.ground_normal=Vector3.UP
+	var tangent_out:Vector3=(outward-d.ground_normal*outward.dot(d.ground_normal)).normalized()
+	d.position=p+d.ground_normal*_rng.randf_range(.045,.10)+tangent_out*_rng.randf_range(.025,.115)
 	d.birth=d.position
 	pool.last=d.position
 	var push:=clampf(speed*.19+slip*.21,.65,5.6)
@@ -379,6 +404,26 @@ func _emit_particle(s:int,p:Vector3,direction:Vector3,outward:Vector3,speed:floa
 		d.life=_rng.randf_range(.18,.55)
 		d.velocity=-direction*push*_rng.randf_range(.4,.85)+outward*lateral*_rng.randf_range(.48,.82)+Vector3.UP*_rng.randf_range(.55,1.6)
 
+func _particle_hits_terrain(d:Droplet)->bool:
+	if d.age<=.05:return false
+	# Cheap continuous contact-plane estimate, then a real ground collision
+	# query only near landing. On a downhill section origin Y would erase
+	# drops floating in mid-air; uphill it would let them sink underground.
+	var delta:=d.position-d.ground_point
+	var h:float=d.ground_point.y-(d.ground_normal.x*delta.x+d.ground_normal.z*delta.z)/maxf(d.ground_normal.y,.30)
+	if d.position.y>h+d.radius+.17:return false
+	_particle_ground_checks+=1
+	var q:=PhysicsRayQueryParameters3D.create(Vector3(d.position.x,h+.65,d.position.z),Vector3(d.position.x,h-.65,d.position.z),1)
+	var hit:=get_world_3d().direct_space_state.intersect_ray(q)
+	if not hit.is_empty() and float(hit.normal.y)>.30:
+		h=hit.position.y
+	elif track.has_method("height_at"):
+		var reported:=float(track.height_at(d.position))
+		if is_finite(reported):h=reported
+	var landed:=d.position.y<=h+d.radius*.68+.004
+	if landed:_particle_landings+=1
+	return landed
+
 func _update_particles(dt:float)->void:
 	for s in range(1,4):
 		var pool:=_particle_pools[s]
@@ -391,7 +436,7 @@ func _update_particles(dt:float)->void:
 			d.velocity*=drag
 			d.velocity.y-=9.81*dt
 			d.position+=d.velocity*dt
-			if d.age>=d.life or (d.position.y<=d.ground_y+.012 and d.age>.05):
+			if d.age>=d.life or _particle_hits_terrain(d):
 				pool.active-=1
 				pool.droplets[i]=pool.droplets[pool.active]
 				pool.droplets[pool.active]=d
@@ -422,6 +467,16 @@ func debug_marks(surface:int)->Array[Vector3]:
 		if r.birth[i]>=0.:out.append(r.points[i])
 	return out
 
+func debug_mark_transforms(surface:int)->Array[Transform3D]:
+	# CPU copies of exact submitted MultiMesh poses, since the headless
+	# dummy rendering server cannot read actual instance buffers back.
+	var out:Array[Transform3D]=[]
+	if surface<0 or surface>=_mark_rings.size():return out
+	var ring:=_mark_rings[surface]
+	for i in ring.used:
+		if ring.birth[i]>=0.:out.append(ring.frames[i])
+	return out
+
 func debug_particles(surface:int)->Array[Vector3]:
 	var out:Array[Vector3]=[]
 	if surface<0 or surface>=_particle_pools.size():return out
@@ -430,7 +485,7 @@ func debug_particles(surface:int)->Array[Vector3]:
 	return out
 
 func stats()->Dictionary:
-	var result:Dictionary={"marks_active":[],"marks_spawned":[],"particles_active":[],"particles_spawned":[],"particles_peak":[],"mark_capacity":[],"particle_capacity":[],"last_mark_world":[],"last_particle_origin":[]}
+	var result:Dictionary={"particle_ground_checks":_particle_ground_checks,"particle_landings":_particle_landings,"marks_active":[],"marks_spawned":[],"particles_active":[],"particles_spawned":[],"particles_peak":[],"mark_capacity":[],"particle_capacity":[],"last_mark_world":[],"last_particle_origin":[]}
 	for i in _mark_rings.size():
 		var ring:=_mark_rings[i]
 		var pool:=_particle_pools[i]

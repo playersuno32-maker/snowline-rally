@@ -183,7 +183,7 @@ func check_fx_marks()->void:
 
 func run()->void:
 	root.size=Vector2i(1280,720)
-	var packed:PackedScene=load("res://scenes/main.tscn")
+	var packed:PackedScene=load("res://tests/fixtures/flat_pad.tscn")
 	scene=packed.instantiate()
 	root.add_child(scene)
 	current_scene=scene

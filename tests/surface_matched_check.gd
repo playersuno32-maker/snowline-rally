@@ -49,7 +49,7 @@ func go_to(target:float)->void:
 	await stop()
 func test()->void:
 	root.size=Vector2i(1280,720)
-	main=(load("res://scenes/main.tscn") as PackedScene).instantiate()
+	main=(load("res://tests/fixtures/flat_pad.tscn") as PackedScene).instantiate()
 	root.add_child(main);current_scene=main
 	await process_frame;await process_frame
 	v=main.get("vehicle");hud=main.get("hud");fx=main.get("effects")

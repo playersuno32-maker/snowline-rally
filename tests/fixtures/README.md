@@ -1,0 +1,2 @@
+# Flat-pad regression fixture
+This scene reproduces the preceding validated development stage solely for automated regression tests of touch controls, car dynamics, four-contact surface transitions and visual effect pools. The tests use current production vehicle, HUD, camera, textures and effects; only the flat track/composition adapter are fixtures. The actual game always starts `res://scenes/main.tscn` and has one continuous race route. The fixture is not a game mode.

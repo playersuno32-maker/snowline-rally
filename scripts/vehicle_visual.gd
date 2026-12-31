@@ -4,6 +4,8 @@ extends Node3D
 ## All geometry generated locally, no external brand/asset or textures.
 const RADIUS:=.385
 var chassis:Node3D
+var cargo:Node3D
+var _cargo_visible_requested:=false
 var wheels:Array[Node3D]=[]
 var steering_pivots:Array[Node3D]=[]
 var brake_mat:StandardMaterial3D
@@ -50,6 +52,7 @@ func _ready()->void:
 	_build_body()
 	_build_cabin()
 	_build_trim()
+	_build_cargo()
 	_wheel_mesh=_make_tire()
 	_tread_mesh=_make_treads()
 	for side in [-1.,1.]:
@@ -58,6 +61,7 @@ func _ready()->void:
 	# Preserve independent pivots for animation, but batch each static model
 	# part by real material so mobile WebGL avoids 150+ separate draw calls.
 	_batch(chassis)
+	_batch(cargo)
 	for wheel in wheels:_batch(wheel)
 
 func _batch(group:Node3D)->void:
@@ -254,6 +258,45 @@ func _build_trim()->void:
 	for side in [-1.,1.]:
 		_box(chassis,Vector3(side*.17,1.018,-1.22),Vector3(.14,.012,.72),_mat.roof)
 
+func _build_cargo()->void:
+	# One low, strapped wood transit crate physically inside the rear cargo
+	# bay (between seat backs and sloping rear glass). No fake HUD cargo:
+	# it is visible through the existing transparent window.
+	cargo=Node3D.new();cargo.name="SecuredDeliveryCargo";chassis.add_child(cargo)
+	var plywood:=_material(Color("#bb955d"),.82)
+	var timber:=_material(Color("#8b6738"),.84)
+	var strap:=_material(Color("#303437"),.69)
+	var label:=_material(Color("#e9e3c6"),.76)
+	_box(cargo,Vector3(0,1.113,1.205),Vector3(.66,.216,.25),plywood)
+	# Real thin slats, darker corner rails and seams on the back.
+	for y in [1.025,1.100,1.175]:
+		_box(cargo,Vector3(0,y,1.333),Vector3(.641,.064,.012),plywood)
+	for x in [-.308,.308]:
+		_box(cargo,Vector3(x,1.113,1.339),Vector3(.039,.223,.018),timber)
+		_box(cargo,Vector3(x,1.225,1.205),Vector3(.039,.018,.26),timber)
+	# Two securing straps actually wrap over the box and reach cargo deck.
+	for x in [-.17,.17]:
+		_box(cargo,Vector3(x,1.231,1.205),Vector3(.033,.014,.267),strap)
+		_box(cargo,Vector3(x,1.119,1.343),Vector3(.033,.229,.012),strap)
+		_bar(cargo,Vector3(x,1.016,1.347),Vector3(x,1.006,1.392),.027,.012,strap)
+		_box(cargo,Vector3(x,1.232,1.265),Vector3(.044,.020,.036),_mat.metal)
+	_box(cargo,Vector3(0,1.151,1.348),Vector3(.10,.061,.006),label)
+	for x in [-.026,-.012,.002,.018]:
+		_box(cargo,Vector3(x,1.151,1.352),Vector3(.006,.036,.002),strap)
+	cargo.visible=_cargo_visible_requested
+
+func set_cargo_visible(enabled:bool)->void:
+	_cargo_visible_requested=enabled
+	if is_instance_valid(cargo):cargo.visible=enabled
+
+func set_ground_pose(pitch:float,roll:float,offset_y:float,dt:float)->void:
+	# Render-only suspension alignment to ground-ray plane. The
+	# CharacterBody collision, yaw and translation are never modified.
+	var alpha:=1.-exp(-16.*dt)
+	rotation.x=lerpf(rotation.x,clampf(pitch,-.13,.13),alpha)
+	rotation.z=lerpf(rotation.z,clampf(roll,-.13,.13),alpha)
+	position.y=lerpf(position.y,clampf(offset_y,-.22,.12),alpha)
+
 func _make_tire()->Mesh:
 	var st:=SurfaceTool.new();st.begin(Mesh.PRIMITIVE_TRIANGLES)
 	var profile:=[Vector2(-.148,.241),Vector2(-.148,.319),Vector2(-.114,.364),Vector2(-.078,.383),Vector2(.078,.383),Vector2(.114,.364),Vector2(.148,.319),Vector2(.148,.241),Vector2(-.148,.241)]
@@ -319,4 +362,5 @@ func reset_state()->void:
 	for wheel in wheels:wheel.rotation.x=0.
 	for front in steering_pivots:front.rotation.y=0.
 	chassis.rotation=Vector3.ZERO
+	rotation=Vector3.ZERO;position.y=0.
 	brake_mat.emission_energy_multiplier=.28
