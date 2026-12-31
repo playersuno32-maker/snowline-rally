@@ -30,6 +30,7 @@ var _keys: Dictionary = {}
 var _reverse_requested := false
 var _telemetry_speed := 0.0
 var _telemetry_reverse := false
+var _telemetry_surface := ""
 var _styles: Dictionary = {}
 var _layout_size := Vector2.ZERO
 
@@ -57,13 +58,14 @@ func sample_input() -> Dictionary:
 		"reverse": _reverse_requested
 	}
 
-func update_telemetry(speed_kmh: float, is_reverse: bool) -> void:
+func update_telemetry(speed_kmh: float, is_reverse: bool, surface_name: String = "") -> void:
 	if not is_finite(speed_kmh):
 		speed_kmh = 0.0
 	var speed := absf(speed_kmh)
-	if roundi(speed) != roundi(_telemetry_speed) or is_reverse != _telemetry_reverse or (speed <= 1.6) != (_telemetry_speed <= 1.6):
+	if roundi(speed) != roundi(_telemetry_speed) or is_reverse != _telemetry_reverse or (speed <= 1.6) != (_telemetry_speed <= 1.6) or surface_name != _telemetry_surface:
 		_telemetry_speed = speed
 		_telemetry_reverse = is_reverse
+		_telemetry_surface = surface_name
 		_redraw()
 	else:
 		_telemetry_speed = speed
@@ -254,6 +256,13 @@ func _draw_hud(c: Control) -> void:
 	var gear_color := AMBER if _telemetry_reverse else ICE
 	_text(c, "R" if _telemetry_reverse else "D", hud.position + Vector2(160.0, 42.0) * scale, roundi(36.0 * scale), gear_color)
 	_text(c, "ХОД", hud.position + Vector2(160.0, 72.0) * scale, roundi(14.0 * scale), MUTED)
+	# Contact name comes from Surface.surface_name through main, not a
+	# second surface table. The original speed/gear card is unchanged.
+	if not _telemetry_surface.is_empty():
+		var surface_card := Rect2(hud.position + Vector2(0.0, 100.0) * scale, Vector2(202.0, 59.0) * scale)
+		c.draw_style_box(_box(PANEL, EDGE, roundi(14.0 * scale)), surface_card)
+		_text(c, "ПОКРЫТИЕ", surface_card.position + Vector2(101.0, 16.0) * scale, roundi(12.0 * scale), MUTED)
+		_text(c, _telemetry_surface, surface_card.position + Vector2(101.0, 39.0) * scale, roundi(23.0 * scale), INK)
 	for action in _rects:
 		var r: Rect2 = _rects[action]
 		var active := _is_active(action)

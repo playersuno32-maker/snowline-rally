@@ -1,13 +1,17 @@
 extends Node3D
-## Controls-only composition. No race, timer, surface mechanics or save state.
+## Composes controls, physical surface sampling and visual effects.
+## No race, timer, duplicated surface mechanics or save state.
 const Vehicle = preload("res://scripts/vehicle.gd")
 const UI = preload("res://scripts/ui.gd")
 const Track = preload("res://scripts/track.gd")
 const ChaseCamera = preload("res://scripts/chase_camera.gd")
+const Surface = preload("res://scripts/surface.gd")
+const SurfaceFX = preload("res://scripts/surface_fx.gd")
 var vehicle: CharacterBody3D
 var hud: CanvasLayer
 var track: Node3D
 var camera: Camera3D
+var effects: Node3D
 
 func _ready() -> void:
 	# Collect one normalized input snapshot before the vehicle's physics
@@ -21,6 +25,13 @@ func _ready() -> void:
 	vehicle.name = "Vehicle"
 	vehicle.transform = track.spawn_transform()
 	add_child(vehicle)
+	# The vehicle samples the actual track contact, not a HUD-selected type.
+	# Connect before the first physics tick; track remains surface-map owner.
+	vehicle.set_surface_sampler(Callable(track, "surface_at"))
+	effects = SurfaceFX.new()
+	effects.name = "SurfaceEffects"
+	add_child(effects)
+	effects.setup(vehicle, track)
 	camera = ChaseCamera.new()
 	camera.name = "ChaseCamera"
 	add_child(camera)
@@ -43,7 +54,7 @@ func _physics_process(_delta: float) -> void:
 
 func _process(_delta: float) -> void:
 	if is_instance_valid(hud) and is_instance_valid(vehicle):
-		hud.update_telemetry(vehicle.speed_kmh(),vehicle.is_reverse())
+		hud.update_telemetry(vehicle.speed_kmh(), vehicle.is_reverse(), Surface.surface_name(vehicle.current_surface_id()))
 
 func _build_light() -> void:
 	var environment := Environment.new()
