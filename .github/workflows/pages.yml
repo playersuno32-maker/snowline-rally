@@ -1,0 +1,130 @@
+name: Build and deploy Godot Web
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GODOT_VERSION: '4.8'
+  GODOT_TAG: 4.8-stable
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      pages: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Settings > Pages > Build and deployment > Source: GitHub Actions
+      # Deliberately does not create or modify repository Pages settings.
+      - name: Configure Pages
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+
+      - name: Install official matching Godot and Web export templates
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d "$RUNNER_TEMP/godot.XXXXXX")"
+          trap 'rm -rf "$tmp"' EXIT
+          editor="Godot_v${GODOT_TAG}_linux.x86_64"
+          templates="Godot_v${GODOT_TAG}_export_templates.tpz"
+          base="https://github.com/godotengine/godot-builds/releases/download/${GODOT_TAG}"
+          curl --fail --location --silent --show-error --retry 4 --retry-all-errors --connect-timeout 30 \
+            --output "$tmp/editor.zip" "$base/$editor.zip"
+          # SHA-256 published by godotengine/godot-builds for 4.8-stable.
+          printf '%s  %s\n' df6cc1aa1dab73ae61bfe9607a4cbcd8e9d8312f1c2792bc7234c2c3bb3b8893 "$tmp/editor.zip" | sha256sum --check --strict
+          unzip -q "$tmp/editor.zip" -d "$tmp/editor"
+          # Editor ZIP layout changed between Godot releases; locate the exact binary.
+          bin="$(find "$tmp/editor" -type f -name "$editor" -print -quit)"
+          test -n "$bin"
+          install -D -m755 "$bin" "$RUNNER_TEMP/godot-bin/godot"
+          "$RUNNER_TEMP/godot-bin/godot" --version | grep -E '^4\.8\.stable\.official\.'
+          echo "$RUNNER_TEMP/godot-bin" >> "$GITHUB_PATH"
+
+          curl --fail --location --silent --show-error --retry 4 --retry-all-errors --connect-timeout 30 \
+            --output "$tmp/templates.tpz" "$base/$templates"
+          printf '%s  %s\n' b8469c093e25fab3b78c8e3e12474cd962550116ba363eac7bb83adc9c730c78 "$tmp/templates.tpz" | sha256sum --check --strict
+          data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
+          template_dir="$data_home/godot/export_templates/${GODOT_VERSION}.stable"
+          mkdir -p "$template_dir"
+          # Only Web templates, not the Android/desktop binaries from the full archive.
+          unzip -j -q -o "$tmp/templates.tpz" 'templates/version.txt' 'templates/web_nothreads_release.zip' -d "$template_dir"
+          test "$(tr -d '\r\n' < "$template_dir/version.txt")" = "${GODOT_VERSION}.stable"
+          test -s "$template_dir/web_nothreads_release.zip"
+
+      - name: Require Compatibility and single-thread Web export
+        run: |
+          set -euo pipefail
+          grep -Eq '^renderer/rendering_method[[:space:]]*=[[:space:]]*"gl_compatibility"' project.godot
+          grep -Eq '^name[[:space:]]*=[[:space:]]*"Web"' export_presets.cfg
+          grep -Eq '^platform[[:space:]]*=[[:space:]]*"Web"' export_presets.cfg
+          grep -Eq '^variant/thread_support[[:space:]]*=[[:space:]]*false' export_presets.cfg
+          grep -Eq '^variant/extensions_support[[:space:]]*=[[:space:]]*false' export_presets.cfg
+
+      - name: Import project and export Web release
+        run: |
+          set -euo pipefail
+          godot --headless --path "$GITHUB_WORKSPACE" --editor --import 2>&1 | tee "$RUNNER_TEMP/godot-import.log"
+          if grep -Eq 'SCRIPT ERROR: Parse Error|Failed to load script|^ERROR:' "$RUNNER_TEMP/godot-import.log"; then
+            echo "::error::Godot import reported errors"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/snowline-pages"
+          godot --headless --path "$GITHUB_WORKSPACE" --export-release "Web" "$RUNNER_TEMP/snowline-pages/index.html" 2>&1 | tee "$RUNNER_TEMP/godot-export.log"
+          if grep -Eq '^SCRIPT ERROR:|^ERROR:' "$RUNNER_TEMP/godot-export.log"; then
+            echo "::error::Godot export reported errors"
+            exit 1
+          fi
+
+      - name: Verify Web release payload
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/snowline-pages"
+          for f in index.html index.js index.wasm index.pck; do
+            test -s "$f" || { echo "::error::Missing or empty export: $f"; exit 1; }
+          done
+          grep -Eq 'const GODOT_THREADS_ENABLED[[:space:]]*=[[:space:]]*false;' index.html
+          python3 - <<'PY'
+          from pathlib import Path
+          for name, signature in [("index.wasm", b"\x00asm"), ("index.pck", b"GDPC")]:
+              with Path(name).open("rb") as stream:
+                  if stream.read(4) != signature:
+                      raise SystemExit(f"Invalid payload signature: {name}")
+          PY
+          touch .nojekyll
+          du -h -- index.html index.js index.wasm index.pck
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: ${{ runner.temp }}/snowline-pages
+
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
